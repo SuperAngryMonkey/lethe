@@ -1,0 +1,25 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.SuperAngryMonkey/lethe",
+  "description": "Finds mailing lists in M365 or Gmail and one-click unsubscribes. Reads headers; cannot send mail.",
+  "repository": {
+    "url": "https://github.com/SuperAngryMonkey/lethe",
+    "source": "github"
+  },
+  "version": "0.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "lethe-mcp",
+      "version": "0.1.0",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        { "name": "LETHE_PROVIDER", "description": "m365 or gmail", "isRequired": true },
+        { "name": "LETHE_M365_CLIENT_ID", "description": "Your Entra app client ID (m365)", "isRequired": false },
+        { "name": "LETHE_M365_TENANT_ID", "description": "Your tenant ID (m365)", "isRequired": false },
+        { "name": "LETHE_GMAIL_CLIENT_SECRETS", "description": "Path to Google OAuth desktop-client JSON (gmail)", "isRequired": false },
+        { "name": "LETHE_HOME", "description": "State directory", "isRequired": false }
+      ]
+    }
+  ]
+}

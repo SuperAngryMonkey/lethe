@@ -339,6 +339,10 @@ def _load_scan(scan_id: str | None):
     return json.loads(p.read_text(encoding="utf-8")), None
 
 
+def _short(url: str, n: int = 120) -> str:
+    return url if len(url) <= n else url[:n] + "…"
+
+
 def _sender_line(s: dict) -> dict:
     return {k: s[k] for k in ("addr", "name", "count", "last", "method", "flags", "status")}
 
@@ -513,7 +517,7 @@ def lethe_unsubscribe(senders: list[str], confirm: bool = False, scan_id: str | 
             skipped.append(dict(addr=a, reason="mailto only: send this yourself", mailto=r["targets"]["mailto"][0]))
         elif r["method"] == "link" and not allow_link_visits:
             skipped.append(dict(addr=a, reason="plain link only: pass allow_link_visits=true",
-                                url=r["targets"]["https"][0]))
+                                url=_short(r["targets"]["https"][0])))
         else:
             plan.append(r)
     if not confirm:
