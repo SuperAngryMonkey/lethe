@@ -1,0 +1,584 @@
+"""lethe: an MCP server that finds your mailing lists and unsubscribes from the ones you choose.
+
+It reads message headers, nothing more. Microsoft 365 gets Mail.Read; Gmail gets
+gmail.metadata, which cannot see message bodies at all. lethe never sends, moves,
+or deletes mail. The one outbound action it takes is the unsubscribe request
+itself, made to the address the sender put in its List-Unsubscribe header, and
+only for senders you name, with confirm=true.
+
+Configuration (environment):
+  LETHE_PROVIDER            m365 | gmail                         (required)
+  LETHE_HOME                state dir (token, scans, audit log)  default ~/.config/lethe
+  LETHE_M365_CLIENT_ID      your Entra app's client ID           (m365)
+  LETHE_M365_TENANT_ID      your tenant ID, or "organizations"   (m365)
+  LETHE_GMAIL_CLIENT_SECRETS path to your Google OAuth desktop-client JSON (gmail)
+  LETHE_WORKERS             parallel unsubscribe requests        default 6
+
+Kill switch: create a file named DISABLED in LETHE_HOME, or set LETHE_DISABLED=1.
+"""
+from __future__ import annotations
+
+import concurrent.futures as cf
+import datetime as dt
+import email.header
+import html
+import ipaddress
+import json
+import os
+import re
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+
+__version__ = "0.1.0"
+
+PROVIDER = os.environ.get("LETHE_PROVIDER", "").strip().lower()
+HOME = Path(os.environ.get("LETHE_HOME", Path.home() / ".config" / "lethe")).expanduser()
+WORKERS = max(1, min(16, int(os.environ.get("LETHE_WORKERS", "6"))))
+UA = f"lethe/{__version__} (+https://github.com/SuperAngryMonkey/lethe)"
+
+M365_CLIENT_ID = os.environ.get("LETHE_M365_CLIENT_ID", "")
+M365_TENANT_ID = os.environ.get("LETHE_M365_TENANT_ID", "organizations")
+M365_SCOPES = ["https://graph.microsoft.com/Mail.Read"]
+GMAIL_SECRETS = os.environ.get("LETHE_GMAIL_CLIENT_SECRETS", "")
+GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.metadata"]
+
+TOKEN_FILE = HOME / "token.json"
+FLOW_FILE = HOME / "pending_flow.json"
+SCANS = HOME / "scans"
+AUDIT = HOME / "audit.log"
+
+mcp = FastMCP("lethe")
+
+
+# ---------------------------------------------------------------- utilities
+
+def _home() -> None:
+    HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
+    SCANS.mkdir(exist_ok=True, mode=0o700)
+
+
+def _disabled() -> bool:
+    return os.environ.get("LETHE_DISABLED") == "1" or (HOME / "DISABLED").exists()
+
+
+def _audit(event: str, **kw) -> None:
+    _home()
+    rec = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "event": event, **kw}
+    with AUDIT.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _write_private(path: Path, text: str) -> None:
+    _home()
+    path.write_text(text, encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
+def _check_provider() -> str | None:
+    if PROVIDER not in ("m365", "gmail"):
+        return "LETHE_PROVIDER must be set to 'm365' or 'gmail'."
+    if PROVIDER == "m365" and not M365_CLIENT_ID:
+        return "LETHE_M365_CLIENT_ID is not set. Register an Entra app (see README) and set it."
+    if PROVIDER == "gmail" and not GMAIL_SECRETS:
+        return "LETHE_GMAIL_CLIENT_SECRETS is not set. Point it at your Google OAuth desktop-client JSON."
+    return None
+
+
+def _http_json(url: str, token: str, tries: int = 5) -> dict:
+    for attempt in range(tries):
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "User-Agent": UA})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 504) and attempt < tries - 1:
+                time.sleep(float(e.headers.get("Retry-After") or 2 ** attempt))
+                continue
+            raise
+    raise RuntimeError("unreachable")
+
+
+# ---------------------------------------------------------------- header parsing
+
+def parse_list_unsubscribe(value: str) -> dict:
+    """Return {'https': [...], 'mailto': [...]} from a List-Unsubscribe header (RFC 2369)."""
+    if not value:
+        return {"https": [], "mailto": []}
+    try:
+        value = str(email.header.make_header(email.header.decode_header(value)))
+    except Exception:
+        pass
+    value = html.unescape(value)
+    items = re.findall(r"<\s*([^>]+?)\s*>", value) or [v.strip() for v in value.split(",")]
+    out = {"https": [], "mailto": []}
+    for it in items:
+        it = re.sub(r"\s+", "", it)
+        low = it.lower()
+        if low.startswith("https://"):
+            out["https"].append(it)
+        elif low.startswith("mailto:"):
+            out["mailto"].append(it)
+    return out
+
+
+def is_one_click(post_header: str) -> bool:
+    return "list-unsubscribe=one-click" in (post_header or "").replace(" ", "").lower()
+
+
+FREEMAIL = {"gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "aol.com", "icloud.com", "proton.me", "gmx.com"}
+IMPERSONATION = re.compile(r"\b(u\.?s\.?\s*postal|usps|irs|internal revenue|social security|"
+                           r"\bboi\b|beneficial ownership|dmv|fedex|dhl)\b", re.I)
+
+
+def flags_for(addr: str, names: list[str], lu_raw: str) -> list[str]:
+    """Cheap heuristics for senders whose unsubscribe link should not be touched."""
+    f = []
+    domain = addr.rsplit("@", 1)[-1]
+    if domain in FREEMAIL:
+        f.append("freemail sender with a mailing-list header")
+    if any(IMPERSONATION.search(n or "") for n in names) and not domain.endswith((".gov", "usps.com", "fedex.com", "dhl.com")):
+        f.append("display name looks like a government or carrier brand on an unrelated domain")
+    if "%%" in (lu_raw or "") or "{{" in (lu_raw or ""):
+        f.append("unsubscribe header contains an unrendered template (sender's mail is broken)")
+    return f
+
+
+# ---------------------------------------------------------------- SSRF-safe requests
+
+def _public_host(host: str) -> bool:
+    try:
+        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if not ip.is_global:
+            return False
+    return True
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        p = urllib.parse.urlparse(newurl)
+        if p.scheme != "https" or not p.hostname or not _public_host(p.hostname):
+            raise urllib.error.URLError(f"refused redirect to {p.scheme}://{p.hostname}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_opener = urllib.request.build_opener(_SafeRedirect)
+
+
+def _request(url: str, post: bool) -> tuple[bool, str]:
+    p = urllib.parse.urlparse(url)
+    if p.scheme != "https" or not p.hostname:
+        return False, "not an https URL"
+    if not _public_host(p.hostname):
+        return False, "host does not resolve to a public address"
+    if post:
+        req = urllib.request.Request(url, data=b"List-Unsubscribe=One-Click", method="POST",
+                                     headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA})
+    else:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+    try:
+        with _opener.open(req, timeout=25) as r:
+            return 200 <= r.status < 300, f"HTTP {r.status}"
+    except urllib.error.HTTPError as e:
+        return False, f"HTTP {e.code}"
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)[:160]
+
+
+# ---------------------------------------------------------------- Microsoft 365
+
+def _m365_app():
+    import msal
+    cache = msal.SerializableTokenCache()
+    if TOKEN_FILE.exists():
+        cache.deserialize(TOKEN_FILE.read_text(encoding="utf-8"))
+    app = msal.PublicClientApplication(M365_CLIENT_ID, authority=f"https://login.microsoftonline.com/{M365_TENANT_ID}",
+                                       token_cache=cache)
+    return app, cache
+
+
+def _m365_save(cache) -> None:
+    if cache.has_state_changed:
+        _write_private(TOKEN_FILE, cache.serialize())
+
+
+def _m365_token() -> tuple[str | None, str | None]:
+    app, cache = _m365_app()
+    accts = app.get_accounts()
+    if not accts:
+        return None, "Not signed in. Call lethe_login, then lethe_login_finish."
+    res = app.acquire_token_silent(M365_SCOPES, account=accts[0])
+    _m365_save(cache)
+    if not res or "access_token" not in res:
+        return None, "Sign-in expired. Call lethe_login, then lethe_login_finish."
+    return res["access_token"], None
+
+
+def _m365_messages(since: dt.datetime):
+    tok, err = _m365_token()
+    if err:
+        raise RuntimeError(err)
+    g = "https://graph.microsoft.com/v1.0/me"
+    skip = set()
+    for wk in ("sentitems", "drafts", "outbox"):
+        try:
+            skip.add(_http_json(f"{g}/mailFolders/{wk}?$select=id", tok)["id"])
+        except Exception:
+            pass
+    q = urllib.parse.urlencode({
+        "$filter": f"receivedDateTime ge {since.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+        "$select": "from,receivedDateTime,parentFolderId,internetMessageHeaders",
+        "$top": "200",
+    })
+    url = f"{g}/messages?{q}"
+    while url:
+        d = _http_json(url, tok)
+        for m in d.get("value", []):
+            if m.get("parentFolderId") in skip:
+                continue
+            ea = (m.get("from") or {}).get("emailAddress") or {}
+            hdr = {h["name"].lower(): h["value"] for h in (m.get("internetMessageHeaders") or [])}
+            yield dict(addr=(ea.get("address") or "").lower(), name=ea.get("name") or "",
+                       when=m.get("receivedDateTime") or "", lu=hdr.get("list-unsubscribe", ""),
+                       lup=hdr.get("list-unsubscribe-post", ""))
+        url = d.get("@odata.nextLink")
+
+
+# ---------------------------------------------------------------- Gmail
+
+def _gmail_creds():
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request
+    if not TOKEN_FILE.exists():
+        return None, "Not signed in. Run `lethe-mcp auth` in a terminal, or call lethe_login."
+    creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), GMAIL_SCOPES)
+    if not creds.valid:
+        if creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+            _write_private(TOKEN_FILE, creds.to_json())
+        else:
+            return None, "Sign-in expired. Run `lethe-mcp auth` or call lethe_login."
+    return creds, None
+
+
+def _gmail_login(timeout: int = 240) -> str:
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    flow = InstalledAppFlow.from_client_secrets_file(GMAIL_SECRETS, GMAIL_SCOPES)
+    creds = flow.run_local_server(port=0, open_browser=True, timeout_seconds=timeout,
+                                  authorization_prompt_message="lethe: opening your browser to sign in to Google: {url}",
+                                  success_message="lethe is signed in. You can close this tab.")
+    _write_private(TOKEN_FILE, creds.to_json())
+    return "Signed in to Gmail (scope gmail.metadata: headers only, no message bodies)."
+
+
+def _gmail_messages(since: dt.datetime):
+    creds, err = _gmail_creds()
+    if err:
+        raise RuntimeError(err)
+    base = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+    cutoff_ms = int(since.timestamp() * 1000)
+    hdrs = "&".join(f"metadataHeaders={h}" for h in ("From", "List-Unsubscribe", "List-Unsubscribe-Post"))
+
+    def get(mid):
+        return _http_json(f"{base}/{mid}?format=metadata&{hdrs}", creds.token)
+
+    page = None
+    with cf.ThreadPoolExecutor(8) as ex:
+        while True:
+            # gmail.metadata does not allow the q= search parameter, so page newest-first and stop at the cutoff
+            url = f"{base}?maxResults=500&includeSpamTrash=true" + (f"&pageToken={page}" if page else "")
+            d = _http_json(url, creds.token)
+            ids = [m["id"] for m in d.get("messages", [])]
+            older = 0
+            for m in ex.map(get, ids):
+                if int(m.get("internalDate", 0)) < cutoff_ms:
+                    older += 1
+                    continue
+                if {"SENT", "DRAFT"} & set(m.get("labelIds", [])):
+                    continue
+                h = {x["name"].lower(): x["value"] for x in m.get("payload", {}).get("headers", [])}
+                frm = h.get("from", "")
+                am = re.search(r"<([^>]+)>", frm)
+                addr = (am.group(1) if am else frm).strip().lower()
+                name = frm.split("<")[0].strip().strip('"') if am else ""
+                when = dt.datetime.fromtimestamp(int(m["internalDate"]) / 1000, dt.timezone.utc).isoformat()
+                yield dict(addr=addr, name=name, when=when, lu=h.get("list-unsubscribe", ""),
+                           lup=h.get("list-unsubscribe-post", ""))
+            page = d.get("nextPageToken")
+            if not page or (ids and older == len(ids)):
+                break
+            if creds.expired:
+                creds, _ = _gmail_creds()
+
+
+# ---------------------------------------------------------------- scans
+
+def _scan_path(scan_id: str | None) -> Path | None:
+    if scan_id:
+        p = SCANS / f"{scan_id}.json"
+        return p if p.exists() else None
+    files = sorted(SCANS.glob("*.json"))
+    return files[-1] if files else None
+
+
+def _load_scan(scan_id: str | None):
+    p = _scan_path(scan_id)
+    if not p:
+        return None, "No scan found. Run lethe_scan first."
+    return json.loads(p.read_text(encoding="utf-8")), None
+
+
+def _sender_line(s: dict) -> dict:
+    return {k: s[k] for k in ("addr", "name", "count", "last", "method", "flags", "status")}
+
+
+# ---------------------------------------------------------------- tools
+
+@mcp.tool()
+def lethe_auth_status() -> dict:
+    """Report the provider, whether lethe is signed in, its scope, and whether the kill switch is on."""
+    err = _check_provider()
+    out = {"provider": PROVIDER or None, "home": str(HOME), "disabled": _disabled(), "version": __version__}
+    if err:
+        out["error"] = err
+        return out
+    if PROVIDER == "m365":
+        app, _ = _m365_app()
+        accts = app.get_accounts()
+        out["signed_in_as"] = accts[0].get("username") if accts else None
+        out["scope"] = M365_SCOPES
+    else:
+        creds, e = _gmail_creds()
+        out["signed_in"] = creds is not None
+        out["scope"] = GMAIL_SCOPES
+        if e:
+            out["note"] = e
+    out["can_send_mail"] = False
+    out["can_modify_mail"] = False
+    return out
+
+
+@mcp.tool()
+def lethe_login() -> str:
+    """Start sign-in. Microsoft 365: returns a URL and code to enter, then call lethe_login_finish.
+    Gmail: opens a browser on this machine and waits up to four minutes for you to approve."""
+    if err := _check_provider():
+        return err
+    if PROVIDER == "gmail":
+        return _gmail_login()
+    app, _ = _m365_app()
+    flow = app.initiate_device_flow(scopes=M365_SCOPES)
+    if "user_code" not in flow:
+        return f"Could not start sign-in: {flow.get('error_description', flow)}"
+    _write_private(FLOW_FILE, json.dumps(flow))
+    return (f"Go to {flow['verification_uri']} and enter code {flow['user_code']}. "
+            "Then call lethe_login_finish.")
+
+
+@mcp.tool()
+def lethe_login_finish() -> str:
+    """Microsoft 365 only: complete the sign-in started by lethe_login. Safe to call repeatedly."""
+    if PROVIDER != "m365":
+        return "lethe_login_finish is only used with Microsoft 365."
+    if not FLOW_FILE.exists():
+        return "No sign-in in progress. Call lethe_login first."
+    flow = json.loads(FLOW_FILE.read_text(encoding="utf-8"))
+    flow["expires_at"] = min(flow.get("expires_at", time.time() + 60), time.time() + 60)
+    app, cache = _m365_app()
+    res = app.acquire_token_by_device_flow(flow)
+    _m365_save(cache)
+    if "access_token" in res:
+        FLOW_FILE.unlink(missing_ok=True)
+        _audit("login", provider="m365")
+        return "Signed in (scope Mail.Read: lethe can read mail, and cannot send, move or delete it)."
+    if res.get("error") in ("authorization_pending", "expired_token") and time.time() < json.loads(FLOW_FILE.read_text())["expires_at"]:
+        return "Code not entered yet. Enter it, then call lethe_login_finish again."
+    return f"Sign-in did not complete: {res.get('error_description') or res.get('error')}"
+
+
+@mcp.tool()
+def lethe_scan(days: int = 90, top: int = 25) -> dict:
+    """Read the From and List-Unsubscribe headers of every message received in the last `days`
+    days (all folders except Sent, Drafts and Outbox), group them by sender, and save the result.
+    Returns totals, the scan_id, and the `top` biggest senders that can be unsubscribed from.
+    A large mailbox can take a few minutes."""
+    if err := _check_provider():
+        return {"error": err}
+    _home()
+    since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=max(1, min(days, 3650)))
+    gen = _m365_messages(since) if PROVIDER == "m365" else _gmail_messages(since)
+    senders: dict[str, dict] = {}
+    total = 0
+    try:
+        for m in gen:
+            total += 1
+            s = senders.setdefault(m["addr"], dict(addr=m["addr"], names=set(), count=0, last="", lu="", lup=""))
+            s["count"] += 1
+            if m["name"]:
+                s["names"].add(m["name"])
+            if m["when"] >= s["last"]:
+                s["last"] = m["when"]
+                if m["lu"]:  # keep the NEWEST header: unsubscribe tokens can expire
+                    s["lu"], s["lup"] = m["lu"], m["lup"]
+            elif m["lu"] and not s["lu"]:
+                s["lu"], s["lup"] = m["lu"], m["lup"]
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"scan failed after {total} messages: {e}"}
+    rows = []
+    for s in senders.values():
+        targets = parse_list_unsubscribe(s["lu"])
+        method = ("one-click" if targets["https"] and is_one_click(s["lup"]) else
+                  "link" if targets["https"] else "mailto" if targets["mailto"] else None)
+        names = sorted(s["names"])
+        rows.append(dict(addr=s["addr"], name=names[0] if names else "", names=names, count=s["count"],
+                         last=s["last"][:10], method=method, targets=targets, lu_raw=s["lu"][:2000],
+                         flags=flags_for(s["addr"], names, s["lu"]) if method else [], status=None))
+    rows.sort(key=lambda r: -r["count"])
+    scan_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    scan = dict(scan_id=scan_id, provider=PROVIDER, days=days, since=since.isoformat(timespec="seconds"),
+                messages=total, senders=rows)
+    _write_private(SCANS / f"{scan_id}.json", json.dumps(scan, ensure_ascii=False))
+    _audit("scan", scan_id=scan_id, messages=total, senders=len(rows))
+    listy = [r for r in rows if r["method"]]
+    c = Counter(r["method"] for r in listy)
+    return dict(scan_id=scan_id, messages=total, senders=len(rows), list_senders=len(listy),
+                list_messages=sum(r["count"] for r in listy), by_method=dict(c),
+                flagged=sum(1 for r in listy if r["flags"]),
+                top=[_sender_line(r) for r in listy[:top]],
+                next="Page through with lethe_senders; unsubscribe with lethe_unsubscribe(senders=[...], confirm=true).")
+
+
+@mcp.tool()
+def lethe_senders(scan_id: str | None = None, query: str = "", method: str = "",
+                  include_non_list: bool = False, limit: int = 50, offset: int = 0) -> dict:
+    """Page through a saved scan (latest by default), biggest senders first.
+    query filters on address or display name; method filters on one-click | link | mailto;
+    include_non_list also shows senders with no List-Unsubscribe header."""
+    scan, err = _load_scan(scan_id)
+    if err:
+        return {"error": err}
+    q = query.lower().strip()
+    rows = [r for r in scan["senders"]
+            if (include_non_list or r["method"])
+            and (not method or r["method"] == method)
+            and (not q or q in r["addr"] or any(q in n.lower() for n in r["names"]))]
+    page = rows[offset: offset + max(1, min(limit, 500))]
+    return dict(scan_id=scan["scan_id"], matched=len(rows), offset=offset,
+                senders=[_sender_line(r) for r in page],
+                more=offset + len(page) < len(rows))
+
+
+@mcp.tool()
+def lethe_unsubscribe(senders: list[str], confirm: bool = False, scan_id: str | None = None,
+                      allow_link_visits: bool = False, include_flagged: bool = False) -> dict:
+    """Unsubscribe from the named sender addresses (from a saved scan; latest by default).
+
+    One-click senders (RFC 8058) get a single POST to their own unsubscribe URL. Senders with
+    only a plain link are skipped unless allow_link_visits=true; a visited link may still need a
+    confirm click on the sender's page. mailto-only senders are never contacted: lethe cannot
+    send mail, so their addresses are returned for you to email yourself. Flagged senders
+    (possible phishing or broken headers) are skipped unless include_flagged=true.
+
+    Nothing happens without confirm=true. Without it, this returns the plan."""
+    if _disabled():
+        return {"error": "lethe is disabled (kill switch)."}
+    scan, err = _load_scan(scan_id)
+    if err:
+        return {"error": err}
+    if isinstance(senders, str):
+        senders = [senders]
+    want = {s.strip().lower() for s in senders if s and s.strip()}
+    idx = {r["addr"]: r for r in scan["senders"]}
+    plan, skipped = [], []
+    for a in sorted(want):
+        r = idx.get(a)
+        if not r:
+            skipped.append(dict(addr=a, reason="not in scan"))
+        elif not r["method"]:
+            skipped.append(dict(addr=a, reason="no List-Unsubscribe header"))
+        elif r["flags"] and not include_flagged:
+            skipped.append(dict(addr=a, reason="flagged: " + "; ".join(r["flags"])))
+        elif r["method"] == "mailto":
+            skipped.append(dict(addr=a, reason="mailto only: send this yourself", mailto=r["targets"]["mailto"][0]))
+        elif r["method"] == "link" and not allow_link_visits:
+            skipped.append(dict(addr=a, reason="plain link only: pass allow_link_visits=true",
+                                url=r["targets"]["https"][0]))
+        else:
+            plan.append(r)
+    if not confirm:
+        return dict(dry_run=True, would_unsubscribe=[dict(addr=r["addr"], method=r["method"]) for r in plan],
+                    skipped=skipped, next="Call again with confirm=true to act.")
+
+    def act(r):
+        url = r["targets"]["https"][0]
+        ok, detail = _request(url, post=(r["method"] == "one-click"))
+        status = ("unsubscribed" if ok and r["method"] == "one-click" else
+                  "link visited (may need a confirm click)" if ok else f"failed: {detail}")
+        return r["addr"], r["method"], status, detail
+
+    results = []
+    with cf.ThreadPoolExecutor(WORKERS) as ex:
+        for addr, method, status, detail in ex.map(act, plan):
+            idx[addr]["status"] = status
+            results.append(dict(addr=addr, method=method, status=status))
+            _audit("unsubscribe", scan_id=scan["scan_id"], addr=addr, method=method, status=status, detail=detail)
+    _write_private(SCANS / f"{scan['scan_id']}.json", json.dumps(scan, ensure_ascii=False))
+    c = Counter("ok" if r["status"] == "unsubscribed" else "visited" if r["status"].startswith("link") else "failed"
+                for r in results)
+    return dict(scan_id=scan["scan_id"], summary=dict(c), results=results, skipped=skipped,
+                note="Senders may take up to 10 days to stop. Existing mail is not touched.")
+
+
+@mcp.tool()
+def lethe_report(scan_id: str | None = None) -> dict:
+    """What has been done for a scan: every sender with a recorded unsubscribe status."""
+    scan, err = _load_scan(scan_id)
+    if err:
+        return {"error": err}
+    done = [_sender_line(r) for r in scan["senders"] if r.get("status")]
+    return dict(scan_id=scan["scan_id"], acted_on=len(done),
+                summary=dict(Counter(r["status"].split(":")[0] for r in done)), senders=done)
+
+
+# ---------------------------------------------------------------- entry points
+
+def _cli_auth() -> int:
+    if err := _check_provider():
+        print(err, file=sys.stderr)
+        return 2
+    if PROVIDER == "gmail":
+        print(_gmail_login())
+        return 0
+    print(lethe_login())
+    input("Press Enter after you have approved the sign-in... ")
+    for _ in range(5):
+        msg = lethe_login_finish()
+        print(msg)
+        if msg.startswith("Signed in"):
+            return 0
+        time.sleep(3)
+    return 1
+
+
+def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "auth":
+        sys.exit(_cli_auth())
+    if len(sys.argv) > 1 and sys.argv[1] in ("-V", "--version"):
+        print(__version__)
+        return
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()
