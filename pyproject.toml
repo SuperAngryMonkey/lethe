@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lethe-mcp"
+version = "0.1.0"
+description = "MCP server that finds your mailing lists and unsubscribes from the ones you choose. Reads headers only; cannot send, move or delete mail."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "800 Pound Gorilla Inc." }]
+keywords = ["mcp", "model-context-protocol", "email", "unsubscribe", "microsoft-365", "gmail", "list-unsubscribe"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Topic :: Communications :: Email",
+]
+dependencies = [
+  "mcp>=1.2.0,<2",
+  "msal>=1.28",
+  "google-auth>=2.29",
+  "google-auth-oauthlib>=1.2",
+  "requests>=2.31",
+]
+
+[project.urls]
+Homepage = "https://github.com/SuperAngryMonkey/lethe"
+Issues = "https://github.com/SuperAngryMonkey/lethe/issues"
+
+[project.scripts]
+lethe-mcp = "server:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["server.py"]
