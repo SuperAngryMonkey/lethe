@@ -72,7 +72,8 @@ def _disabled() -> bool:
 def _audit(event: str, **kw) -> None:
     _home()
     rec = {"ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "event": event, **kw}
-    with AUDIT.open("a", encoding="utf-8") as f:
+    fd = os.open(AUDIT, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
@@ -92,16 +93,29 @@ def _check_provider() -> str | None:
     return None
 
 
-def _http_json(url: str, token: str, tries: int = 5) -> dict:
+def _http_json(url: str, token: str, tries: int = 8) -> dict:
+    """GET JSON with retries on throttling. Gmail signals per-user quota with 403
+    ("Quota exceeded ... per minute per user" / rateLimitExceeded), not only 429."""
     for attempt in range(tries):
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "User-Agent": UA})
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
-            if e.code in (429, 500, 502, 503, 504) and attempt < tries - 1:
-                time.sleep(float(e.headers.get("Retry-After") or 2 ** attempt))
+            body = ""
+            if e.code == 403:
+                try:
+                    body = e.read().decode("utf-8", "replace")
+                except Exception:
+                    body = ""
+            throttled = e.code in (429, 500, 502, 503, 504) or (
+                e.code == 403 and re.search(r"quota|rateLimit|userRateLimit", body, re.I))
+            if throttled and attempt < tries - 1:
+                wait = float(e.headers.get("Retry-After") or min(60, 2 ** (attempt + 1)))
+                time.sleep(wait)
                 continue
+            if body:
+                raise RuntimeError(f"HTTP {e.code}: {body[:300]}") from e
             raise
     raise RuntimeError("unreachable")
 
@@ -277,7 +291,8 @@ def _gmail_login(timeout: int = 240) -> str:
     flow = InstalledAppFlow.from_client_secrets_file(GMAIL_SECRETS, GMAIL_SCOPES)
     creds = flow.run_local_server(port=0, open_browser=True, timeout_seconds=timeout,
                                   authorization_prompt_message="lethe: opening your browser to sign in to Google: {url}",
-                                  success_message="lethe is signed in. You can close this tab.")
+                                  success_message="lethe is signed in. You can close this tab.",
+                                  prompt="consent")
     _write_private(TOKEN_FILE, creds.to_json())
     return "Signed in to Gmail (scope gmail.metadata: headers only, no message bodies)."
 
@@ -294,7 +309,7 @@ def _gmail_messages(since: dt.datetime):
         return _http_json(f"{base}/{mid}?format=metadata&{hdrs}", creds.token)
 
     page = None
-    with cf.ThreadPoolExecutor(8) as ex:
+    with cf.ThreadPoolExecutor(4) as ex:
         while True:
             # gmail.metadata does not allow the q= search parameter, so page newest-first and stop at the cutoff
             url = f"{base}?maxResults=500&includeSpamTrash=true" + (f"&pageToken={page}" if page else "")
