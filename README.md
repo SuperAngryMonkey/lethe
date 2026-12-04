@@ -54,9 +54,13 @@ On its first real mailbox (90 days, 13,042 messages), lethe found 592 senders wi
 
 ## Install
 
+Install straight from GitHub with [uv](https://docs.astral.sh/uv/):
+
 ```
-pip install lethe-mcp      # or: uvx lethe-mcp
+uvx --from git+https://github.com/SuperAngryMonkey/lethe@v0.1.0 lethe-mcp --version
 ```
+
+(A PyPI package, `lethe-mcp`, and an MCP registry listing are coming. Until then, use the GitHub form in the configs below.)
 
 ### Microsoft 365
 
@@ -72,7 +76,7 @@ lethe has no shared app registration. Register your own (five minutes):
   "mcpServers": {
     "lethe": {
       "command": "uvx",
-      "args": ["lethe-mcp"],
+      "args": ["--from", "git+https://github.com/SuperAngryMonkey/lethe@v0.1.0", "lethe-mcp"],
       "env": {
         "LETHE_PROVIDER": "m365",
         "LETHE_M365_CLIENT_ID": "<client id>",
@@ -94,7 +98,7 @@ Then ask your assistant to run `lethe_login`, enter the code it shows, and run `
 ```json
 "lethe-gmail": {
   "command": "uvx",
-  "args": ["lethe-mcp"],
+  "args": ["--from", "git+https://github.com/SuperAngryMonkey/lethe@v0.1.0", "lethe-mcp"],
   "env": {
     "LETHE_PROVIDER": "gmail",
     "LETHE_GMAIL_CLIENT_SECRETS": "/path/to/client_secret.json",

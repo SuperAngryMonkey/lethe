@@ -18,6 +18,8 @@ jobs:
           name: dist
           path: dist/
   pypi:
+    # Off until the PyPI trusted publisher exists: set repo variable PYPI_ENABLED=true
+    if: vars.PYPI_ENABLED == 'true'
     needs: build
     runs-on: ubuntu-latest
     environment: pypi
