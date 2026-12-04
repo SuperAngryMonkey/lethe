@@ -105,7 +105,7 @@ Then ask your assistant to run `lethe_login`, enter the code it shows, and run `
 
 Sign in with `lethe-mcp auth` in a terminal (a browser opens), or ask for `lethe_login`. `gmail.metadata` is a restricted scope: in Testing mode Google lets you and your listed test users use your own client without verification, and the refresh token lasts seven days before you sign in again.
 
-`gmail.metadata` does not allow Gmail's search syntax, so lethe pages through mail newest-first and stops at the cutoff date. Large Gmail boxes scan more slowly than M365.
+`gmail.metadata` does not allow Gmail's search syntax, so lethe pages through mail newest-first and stops at the cutoff date. A new Google Cloud project has a low per-minute quota; lethe backs off and retries when it hits it, so a large 90-day Gmail scan can take several minutes.
 
 ### Several mailboxes
 
