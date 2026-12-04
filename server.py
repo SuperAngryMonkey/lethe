@@ -315,23 +315,31 @@ def _gmail_messages(since: dt.datetime):
             url = f"{base}?maxResults=500&includeSpamTrash=true" + (f"&pageToken={page}" if page else "")
             d = _http_json(url, creds.token)
             ids = [m["id"] for m in d.get("messages", [])]
-            older = 0
-            for m in ex.map(get, ids):
-                if int(m.get("internalDate", 0)) < cutoff_ms:
-                    older += 1
-                    continue
-                if {"SENT", "DRAFT"} & set(m.get("labelIds", [])):
-                    continue
-                h = {x["name"].lower(): x["value"] for x in m.get("payload", {}).get("headers", [])}
-                frm = h.get("from", "")
-                am = re.search(r"<([^>]+)>", frm)
-                addr = (am.group(1) if am else frm).strip().lower()
-                name = frm.split("<")[0].strip().strip('"') if am else ""
-                when = dt.datetime.fromtimestamp(int(m["internalDate"]) / 1000, dt.timezone.utc).isoformat()
-                yield dict(addr=addr, name=name, when=when, lu=h.get("list-unsubscribe", ""),
-                           lup=h.get("list-unsubscribe-post", ""))
+            done = False
+            # The list is newest-first. Fetch headers in small chunks and stop at the first
+            # chunk that is entirely older than the cutoff, so a short window stays cheap.
+            for i in range(0, len(ids), 20):
+                older = 0
+                chunk = list(ex.map(get, ids[i:i + 20]))
+                for m in chunk:
+                    if int(m.get("internalDate", 0)) < cutoff_ms:
+                        older += 1
+                        continue
+                    if {"SENT", "DRAFT"} & set(m.get("labelIds", [])):
+                        continue
+                    h = {x["name"].lower(): x["value"] for x in m.get("payload", {}).get("headers", [])}
+                    frm = h.get("from", "")
+                    am = re.search(r"<([^>]+)>", frm)
+                    addr = (am.group(1) if am else frm).strip().lower()
+                    name = frm.split("<")[0].strip().strip('"') if am else ""
+                    when = dt.datetime.fromtimestamp(int(m["internalDate"]) / 1000, dt.timezone.utc).isoformat()
+                    yield dict(addr=addr, name=name, when=when, lu=h.get("list-unsubscribe", ""),
+                               lup=h.get("list-unsubscribe-post", ""))
+                if chunk and older == len(chunk):
+                    done = True
+                    break
             page = d.get("nextPageToken")
-            if not page or (ids and older == len(ids)):
+            if done or not page:
                 break
             if creds.expired:
                 creds, _ = _gmail_creds()
