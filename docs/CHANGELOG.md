@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Manual unsubscribe list (`manual_unsubscribe.json` in `LETHE_HOME`): senders whose only route is a web link, or whose automatic unsubscribe failed, with sender, list ID, link and date first seen. New tools `lethe_manual_list` and `lethe_manual_done`. Scans now read the `List-Id` header.
+
 ## 0.1.0 — 2026-12-04
 
 - First version. Microsoft 365 (`Mail.Read`, MSAL device code) and Gmail (`gmail.metadata`, loopback OAuth).

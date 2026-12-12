@@ -8,7 +8,7 @@ only for senders you name, with confirm=true.
 
 Configuration (environment):
   LETHE_PROVIDER            m365 | gmail                         (required)
-  LETHE_HOME                state dir (token, scans, audit log)  default ~/.config/lethe
+  LETHE_HOME                state dir (token, scans, manual list, audit log)  default ~/.config/lethe
   LETHE_M365_CLIENT_ID      your Entra app's client ID           (m365)
   LETHE_M365_TENANT_ID      your tenant ID, or "organizations"   (m365)
   LETHE_GMAIL_CLIENT_SECRETS path to your Google OAuth desktop-client JSON (gmail)
@@ -54,6 +54,7 @@ TOKEN_FILE = HOME / "token.json"
 FLOW_FILE = HOME / "pending_flow.json"
 SCANS = HOME / "scans"
 AUDIT = HOME / "audit.log"
+MANUAL_FILE = HOME / "manual_unsubscribe.json"  # not in scans/: _scan_path globs that dir
 
 mcp = FastMCP("lethe")
 
@@ -141,6 +142,18 @@ def parse_list_unsubscribe(value: str) -> dict:
         elif low.startswith("mailto:"):
             out["mailto"].append(it)
     return out
+
+
+def parse_list_id(value: str) -> str:
+    """The list identifier from a List-Id header (RFC 2919): the part in <...>, else the bare value."""
+    if not value:
+        return ""
+    try:
+        value = str(email.header.make_header(email.header.decode_header(value)))
+    except Exception:
+        pass
+    m = re.search(r"<\s*([^>]+?)\s*>", value)
+    return re.sub(r"\s+", "", m.group(1) if m else value)[:200]
 
 
 def is_one_click(post_header: str) -> bool:
@@ -265,7 +278,7 @@ def _m365_messages(since: dt.datetime):
             hdr = {h["name"].lower(): h["value"] for h in (m.get("internetMessageHeaders") or [])}
             yield dict(addr=(ea.get("address") or "").lower(), name=ea.get("name") or "",
                        when=m.get("receivedDateTime") or "", lu=hdr.get("list-unsubscribe", ""),
-                       lup=hdr.get("list-unsubscribe-post", ""))
+                       lup=hdr.get("list-unsubscribe-post", ""), lid=hdr.get("list-id", ""))
         url = d.get("@odata.nextLink")
 
 
@@ -303,7 +316,7 @@ def _gmail_messages(since: dt.datetime):
         raise RuntimeError(err)
     base = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
     cutoff_ms = int(since.timestamp() * 1000)
-    hdrs = "&".join(f"metadataHeaders={h}" for h in ("From", "List-Unsubscribe", "List-Unsubscribe-Post"))
+    hdrs = "&".join(f"metadataHeaders={h}" for h in ("From", "List-Unsubscribe", "List-Unsubscribe-Post", "List-Id"))
 
     def get(mid):
         return _http_json(f"{base}/{mid}?format=metadata&{hdrs}", creds.token)
@@ -334,7 +347,7 @@ def _gmail_messages(since: dt.datetime):
                     name = frm.split("<")[0].strip().strip('"') if am else ""
                     when = dt.datetime.fromtimestamp(int(m["internalDate"]) / 1000, dt.timezone.utc).isoformat()
                     yield dict(addr=addr, name=name, when=when, lu=h.get("list-unsubscribe", ""),
-                               lup=h.get("list-unsubscribe-post", ""))
+                               lup=h.get("list-unsubscribe-post", ""), lid=h.get("list-id", ""))
                 if chunk and older == len(chunk):
                     done = True
                     break
@@ -368,6 +381,40 @@ def _short(url: str, n: int = 120) -> str:
 
 def _sender_line(s: dict) -> dict:
     return {k: s[k] for k in ("addr", "name", "count", "last", "method", "flags", "status")}
+
+
+# ---------------------------------------------------------------- manual unsubscribe list
+
+def _manual_load() -> dict[str, dict]:
+    """Entries keyed by sender address. A scan groups mail by sender, so there is one entry per sender."""
+    if not MANUAL_FILE.exists():
+        return {}
+    return json.loads(MANUAL_FILE.read_text(encoding="utf-8"))
+
+
+def _manual_save(entries: dict[str, dict]) -> None:
+    tmp = MANUAL_FILE.with_name(MANUAL_FILE.name + ".tmp")
+    _write_private(tmp, json.dumps(entries, ensure_ascii=False, indent=1))
+    os.replace(tmp, MANUAL_FILE)
+
+
+def _manual_record(found: list[dict]) -> int:
+    """Add senders that need a manual unsubscribe; return how many are new. A sender already on the
+    list keeps its first_seen and done state, and gets the newest link (tokens expire)."""
+    if not found:
+        return 0
+    entries = _manual_load()
+    today = dt.datetime.now(dt.timezone.utc).date().isoformat()
+    new = 0
+    for f in found:
+        cur = entries.get(f["addr"])
+        if cur is None:
+            new += 1
+            cur = entries[f["addr"]] = dict(addr=f["addr"], first_seen=today, done=False, done_at=None)
+        cur.update(name=f["name"], list_id=f["list_id"] or cur.get("list_id", ""), url=f["url"],
+                   reason=f["reason"], flags=f["flags"])
+    _manual_save(entries)
+    return new
 
 
 # ---------------------------------------------------------------- tools
@@ -450,16 +497,16 @@ def lethe_scan(days: int = 90, top: int = 25) -> dict:
     try:
         for m in gen:
             total += 1
-            s = senders.setdefault(m["addr"], dict(addr=m["addr"], names=set(), count=0, last="", lu="", lup=""))
+            s = senders.setdefault(m["addr"], dict(addr=m["addr"], names=set(), count=0, last="", lu="", lup="", lid=""))
             s["count"] += 1
             if m["name"]:
                 s["names"].add(m["name"])
             if m["when"] >= s["last"]:
                 s["last"] = m["when"]
                 if m["lu"]:  # keep the NEWEST header: unsubscribe tokens can expire
-                    s["lu"], s["lup"] = m["lu"], m["lup"]
+                    s["lu"], s["lup"], s["lid"] = m["lu"], m["lup"], m["lid"]
             elif m["lu"] and not s["lu"]:
-                s["lu"], s["lup"] = m["lu"], m["lup"]
+                s["lu"], s["lup"], s["lid"] = m["lu"], m["lup"], m["lid"]
     except Exception as e:  # noqa: BLE001
         return {"error": f"scan failed after {total} messages: {e}"}
     rows = []
@@ -469,7 +516,7 @@ def lethe_scan(days: int = 90, top: int = 25) -> dict:
                   "link" if targets["https"] else "mailto" if targets["mailto"] else None)
         names = sorted(s["names"])
         rows.append(dict(addr=s["addr"], name=names[0] if names else "", names=names, count=s["count"],
-                         last=s["last"][:10], method=method, targets=targets, lu_raw=s["lu"][:2000],
+                         last=s["last"][:10], method=method, targets=targets, lu_raw=s["lu"][:2000], list_id=parse_list_id(s["lid"]),
                          flags=flags_for(s["addr"], names, s["lu"]) if method else [], status=None))
     rows.sort(key=lambda r: -r["count"])
     scan_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -477,13 +524,21 @@ def lethe_scan(days: int = 90, top: int = 25) -> dict:
                 messages=total, senders=rows)
     _write_private(SCANS / f"{scan_id}.json", json.dumps(scan, ensure_ascii=False))
     _audit("scan", scan_id=scan_id, messages=total, senders=len(rows))
+    # Link-only senders need a click-through or login that lethe cannot do. Flagged senders are left
+    # off: their links are the ones not to touch.
+    manual_new = _manual_record([
+        dict(addr=r["addr"], name=r["name"], list_id=r["list_id"], url=r["targets"]["https"][0],
+             reason="only a web link: needs a click-through or login", flags=r["flags"])
+        for r in rows if r["method"] == "link" and not r["flags"]])
     listy = [r for r in rows if r["method"]]
     c = Counter(r["method"] for r in listy)
     return dict(scan_id=scan_id, messages=total, senders=len(rows), list_senders=len(listy),
                 list_messages=sum(r["count"] for r in listy), by_method=dict(c),
                 flagged=sum(1 for r in listy if r["flags"]),
+                manual_new=manual_new,
                 top=[_sender_line(r) for r in listy[:top]],
-                next="Page through with lethe_senders; unsubscribe with lethe_unsubscribe(senders=[...], confirm=true).")
+                next="Page through with lethe_senders; unsubscribe with lethe_unsubscribe(senders=[...], confirm=true). "
+                     "Senders that need a manual unsubscribe are kept by lethe_manual_list.")
 
 
 @mcp.tool()
@@ -561,10 +616,54 @@ def lethe_unsubscribe(senders: list[str], confirm: bool = False, scan_id: str | 
             results.append(dict(addr=addr, method=method, status=status))
             _audit("unsubscribe", scan_id=scan["scan_id"], addr=addr, method=method, status=status, detail=detail)
     _write_private(SCANS / f"{scan['scan_id']}.json", json.dumps(scan, ensure_ascii=False))
+    manual_new = _manual_record([
+        dict(addr=r["addr"], name=r["name"], list_id=r.get("list_id", ""), url=r["targets"]["https"][0],
+             reason=f"automatic unsubscribe failed: {idx[r['addr']]['status'][len('failed: '):]}", flags=r["flags"])
+        for r in plan if idx[r["addr"]]["status"].startswith("failed")])
     c = Counter("ok" if r["status"] == "unsubscribed" else "visited" if r["status"].startswith("link") else "failed"
                 for r in results)
     return dict(scan_id=scan["scan_id"], summary=dict(c), results=results, skipped=skipped,
+                manual_new=manual_new,
                 note="Senders may take up to 10 days to stop. Existing mail is not touched.")
+
+
+@mcp.tool()
+def lethe_manual_list(include_done: bool = False, query: str = "", limit: int = 50, offset: int = 0) -> dict:
+    """Senders that lethe could not unsubscribe from automatically and you must do by hand: their
+    only unsubscribe route is a web page (a click-through or login), or the automatic request failed.
+    Each has the sender, list ID, link, reason and the date first seen. Pending entries by default;
+    include_done=true also shows the ones marked done. query filters on address, name or list ID.
+    Mark entries finished with lethe_manual_done."""
+    entries = _manual_load()
+    q = query.lower().strip()
+    rows = sorted((e for e in entries.values()
+                   if (include_done or not e["done"])
+                   and (not q or q in e["addr"] or q in e["name"].lower() or q in e["list_id"].lower())),
+                  key=lambda e: (e["done"], e["first_seen"], e["addr"]))
+    page = rows[offset: offset + max(1, min(limit, 500))]
+    return dict(pending=sum(1 for e in entries.values() if not e["done"]),
+                done=sum(1 for e in entries.values() if e["done"]),
+                matched=len(rows), offset=offset, entries=page, more=offset + len(page) < len(rows))
+
+
+@mcp.tool()
+def lethe_manual_done(senders: list[str], done: bool = True) -> dict:
+    """Mark the named sender addresses on the manual unsubscribe list as done (you unsubscribed by
+    hand). Pass done=false to put them back. Nothing is sent anywhere."""
+    if isinstance(senders, str):
+        senders = [senders]
+    want = sorted({s.strip().lower() for s in senders if s and s.strip()})
+    entries = _manual_load()
+    now = dt.datetime.now(dt.timezone.utc).date().isoformat()
+    updated = [a for a in want if a in entries]
+    for a in updated:
+        entries[a]["done"] = done
+        entries[a]["done_at"] = now if done else None
+        _audit("manual_done" if done else "manual_reopen", addr=a)
+    if updated:
+        _manual_save(entries)
+    return dict(updated=updated, not_found=[a for a in want if a not in entries],
+                pending=sum(1 for e in entries.values() if not e["done"]))
 
 
 @mcp.tool()

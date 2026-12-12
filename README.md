@@ -32,6 +32,8 @@ See [SECURITY.md](SECURITY.md) for what these guarantees rest on and where they 
 | `lethe_scan(days=90)` | Read `From` + `List-Unsubscribe` headers, group by sender, save a scan |
 | `lethe_senders(query, method, limit, offset)` | Page through a scan, biggest senders first |
 | `lethe_unsubscribe(senders=[...], confirm)` | Without `confirm`, returns the plan. With it, sends one-click unsubscribes |
+| `lethe_manual_list(include_done, query)` | Senders you have to unsubscribe from by hand: sender, list ID, link, reason, date first seen |
+| `lethe_manual_done(senders=[...])` | Mark entries on that list done (`done=false` puts them back) |
 | `lethe_report` | Everything done for a scan, per sender |
 
 Typical session: *"Scan my mail for the last 90 days, show me the 40 biggest senders, then unsubscribe from everything except my bank and the airline."*
@@ -43,6 +45,23 @@ On its first real mailbox (90 days, 13,042 messages), lethe found 592 senders wi
 - **one-click** — the sender advertises `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. lethe POSTs that body to the sender's https URL. It is the same mechanism mail providers use behind their own Unsubscribe buttons, and Gmail and Yahoo require it of bulk senders, so most lists support it.
 - **link** — an https URL with no one-click support. Skipped unless you pass `allow_link_visits=true`; a visited link may still need a confirm click on the sender's page.
 - **mailto** — reported back to you, never sent.
+
+### The manual unsubscribe list
+
+Some senders can't be unsubscribed from automatically. lethe keeps a persistent list of them so they don't get lost between scans. A sender goes on it when:
+
+- its only unsubscribe route is a plain web link (the **link** method above), which may need a click-through or a login. lethe can't tell from the headers which, so every link-only sender is listed. This happens during `lethe_scan`; or
+- `lethe_unsubscribe` tried the sender's one-click POST or link and the request failed.
+
+Each entry has the sender address, display name, list ID (from the `List-Id` header, if the sender sets one), the unsubscribe link, the reason, and the date first seen. Run `lethe_manual_list` to see the pending ones, open the links yourself, then `lethe_manual_done(senders=[...])`.
+
+Details:
+
+- It lives in `manual_unsubscribe.json` in `LETHE_HOME`, next to `token.json`, mode 600. Unlike a scan, it survives re-scans.
+- One entry per sender address. Re-scanning refreshes the link (tokens expire) and the reason, but keeps the first-seen date and the done state.
+- Senders lethe flags as suspicious are not added by the scan, since their links are the ones not to open. If you force one through with `include_flagged=true` and it fails, it is added with its flags shown.
+- mailto-only senders are not on the list. They are reported by `lethe_unsubscribe` as before.
+- Marking an entry done is local bookkeeping; nothing is sent to the sender.
 
 ### Safety rails
 
@@ -120,7 +139,7 @@ Run one entry per mailbox, each with its own `LETHE_HOME`.
 | Variable | Default | |
 |---|---|---|
 | `LETHE_PROVIDER` | — | `m365` or `gmail` (required) |
-| `LETHE_HOME` | `~/.config/lethe` | token, saved scans, audit log, kill switch |
+| `LETHE_HOME` | `~/.config/lethe` | token, saved scans, manual unsubscribe list, audit log, kill switch |
 | `LETHE_M365_CLIENT_ID` | — | your Entra app |
 | `LETHE_M365_TENANT_ID` | `organizations` | your tenant |
 | `LETHE_GMAIL_CLIENT_SECRETS` | — | path to the desktop-client JSON |
@@ -129,7 +148,7 @@ Run one entry per mailbox, each with its own `LETHE_HOME`.
 ## Limits
 
 - Unsubscribing stops future mail; existing messages are untouched. Senders are allowed up to ten days to comply.
-- Some senders reject automated requests (403/429) or publish broken headers. These are reported as failures; do them by hand.
+- Some senders reject automated requests (403/429) or publish broken headers. These are reported as failures and added to the manual unsubscribe list; do them by hand.
 - Microsoft 365 is `/me` only — no shared mailboxes.
 
 ## Documentation
