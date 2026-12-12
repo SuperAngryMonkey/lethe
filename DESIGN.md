@@ -53,6 +53,7 @@ LETHE_HOME/           (mode 700)
   token.json          refresh token (mode 600)
   pending_flow.json   M365 device-code flow in progress (mode 600, transient)
   scans/<id>.json     saved scans with per-sender status (mode 600)
+  manual_unsubscribe.json  senders to unsubscribe from by hand, kept across scans (mode 600)
   audit.log           JSONL: login, scan, unsubscribe
   DISABLED            kill switch, if present
 ```
