@@ -20,7 +20,6 @@ Decisions (Ghost, 2026-12-03): separate MCP (not folded into iris — iris's no-
 - Google Cloud project **lethe-516716** under monkeydivers@gmail.com: Gmail API on, consent screen External/Testing, scope gmail.metadata, test user monkeydivers@gmail.com, desktop client "lethe desktop". Client JSON lives only at ~/.config/lethe-gmail/client_secret.json on mac-studio (mode 600) — never in the repo. Loopback sign-in verified.
 - Gmail lessons: a brand-new project hits "Units per minute per user" quota fast and Gmail reports it as **403**, not 429, so `_http_json` treats quota 403s as retryable. Fetching metadata for a whole 500-id page is wasteful for short windows: now chunks of 20 with early stop (14-day scan 203s → 6s).
 - GitHub: SuperAngryMonkey/lethe, public. Remote is SSH.
-- Dev harness `tests/harness_iris_token.py` scans using the iris token cache (no longer needed now lethe has its own app).
 
 ## Publishing checklist (same as iris / kairos)
 
