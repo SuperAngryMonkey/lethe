@@ -13,6 +13,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(s, "SCANS", tmp_path / "scans")
     monkeypatch.setattr(s, "AUDIT", tmp_path / "audit.log")
     monkeypatch.setattr(s, "MANUAL_FILE", tmp_path / "manual_unsubscribe.json")
+    monkeypatch.setattr(s, "DECISIONS_FILE", tmp_path / "decisions.json")
+    monkeypatch.setattr(s, "REVIEWS", tmp_path / "reviews")
     monkeypatch.setattr(s, "PROVIDER", "m365")
     monkeypatch.setattr(s, "M365_CLIENT_ID", "x")
     return tmp_path

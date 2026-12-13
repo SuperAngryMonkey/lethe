@@ -55,6 +55,8 @@ FLOW_FILE = HOME / "pending_flow.json"
 SCANS = HOME / "scans"
 AUDIT = HOME / "audit.log"
 MANUAL_FILE = HOME / "manual_unsubscribe.json"  # not in scans/: _scan_path globs that dir
+DECISIONS_FILE = HOME / "decisions.json"  # every sender you have decided on: keep, unsubscribed, junk, rule, leave
+REVIEWS = HOME / "reviews"
 
 mcp = FastMCP("lethe")
 
@@ -417,6 +419,246 @@ def _manual_record(found: list[dict]) -> int:
     return new
 
 
+# ---------------------------------------------------------------- decisions
+
+DECISION_STATES = ("keep", "unsubscribed", "junk", "rule", "leave")
+
+
+def _list_targets(r: dict, allow_link_visits: bool) -> list[dict]:
+    """The unsubscribe requests to make for one sender: one per list it runs. Scans made before
+    lists were tracked fall back to the sender's newest header."""
+    lists = r.get("lists") or [dict(list_id=r.get("list_id") or r["addr"], name=r.get("name", ""),
+                                    method=r["method"], url=(r["targets"]["https"] or [""])[0])]
+    return [l for l in lists if (l.get("url") or "").lower().startswith("https://")
+            and (l["method"] == "one-click" or (l["method"] == "link" and allow_link_visits))]
+
+
+def _decisions_load() -> dict[str, dict]:
+    """Every sender you have decided on, keyed by address: status (keep, unsubscribed, junk, rule,
+    leave), the date decided, and the sender's name."""
+    if not DECISIONS_FILE.exists():
+        return {}
+    return json.loads(DECISIONS_FILE.read_text(encoding="utf-8"))
+
+
+def _decisions_save(entries: dict[str, dict]) -> None:
+    tmp = DECISIONS_FILE.with_name(DECISIONS_FILE.name + ".tmp")
+    _write_private(tmp, json.dumps(entries, ensure_ascii=False, indent=1))
+    os.replace(tmp, DECISIONS_FILE)
+
+
+def _decide_many(items: list[tuple[str, str, str]]) -> None:
+    """Record (addr, status, name) decisions, dated today. A newer decision replaces an older one."""
+    if not items:
+        return
+    _home()
+    entries = _decisions_load()
+    today = dt.date.today().isoformat()
+    for addr, status, name in items:
+        e = entries.get(addr, {})
+        e.update(status=status, since=today)
+        if name and not e.get("name"):
+            e["name"] = name
+        entries[addr] = e
+    _decisions_save(entries)
+
+
+def _decide(addr: str, status: str, name: str = "") -> None:
+    _decide_many([(addr, status, name)])
+
+
+# ---------------------------------------------------------------- review page
+
+REVIEW_ACTIONS = {"KEEP": "keep", "UNSUB": "unsub", "UNSUB-ALL-LISTS": "unsub", "RESEND": "unsub",
+                  "JUNK": "junk", "RULE-DELETE": "rule", "WAIT": "wait", "LEAVE": "leave"}
+
+
+def parse_review_text(text: str) -> dict[str, list[str]]:
+    """Read the text the review page's Copy decisions button makes:
+    a heading per action ("UNSUB (8):"), then one sender per line. A line may carry a mailbox
+    label before the address ("800PG a@b.com"); the address is the last word."""
+    out: dict[str, list[str]] = {}
+    cur = None
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = re.match(r"^([A-Z][A-Z-]*)\s*\(\d+\)\s*:?$", line)
+        if m:
+            cur = REVIEW_ACTIONS.get(m.group(1))
+            continue
+        addr = line.split()[-1].strip("<>,;").lower()
+        if cur and "@" in addr and addr not in out.setdefault(cur, []):
+            out[cur].append(addr)
+    return out
+
+
+def _review_data(scan: dict, decisions: dict[str, dict]) -> dict:
+    """Sort a scan's senders into the review page's sections."""
+    try:
+        scan_day = dt.datetime.strptime(scan["scan_id"][:8], "%Y%m%d").date()
+    except ValueError:
+        scan_day = dt.date.today()
+    quiet_before = (scan_day - dt.timedelta(days=7)).isoformat()
+    flagged, new, still, quiet, nohdr = [], [], [], [], []
+    for r in scan["senders"]:
+        base = dict(addr=r["addr"], name=r.get("name") or r["addr"], count=r["count"], last=r["last"],
+                    method=r.get("method"), lists=len(r.get("lists") or []))
+        d = decisions.get(r["addr"])
+        if d:
+            if d.get("status") == "unsubscribed" and r["last"] > d.get("since", ""):
+                (quiet if r["last"] < quiet_before else still).append(dict(base, since=d["since"]))
+            continue
+        if r.get("method"):
+            if r.get("flags"):
+                flagged.append(dict(base, why="; ".join(r["flags"])))
+            else:
+                new.append(base)
+        elif r["count"] >= 3:
+            nohdr.append(base)
+    return dict(scan_id=scan["scan_id"], scan_day=scan_day.isoformat(), provider=scan.get("provider", PROVIDER),
+                days=scan.get("days"), messages=scan.get("messages", 0), senders=len(scan["senders"]),
+                list_senders=sum(1 for r in scan["senders"] if r.get("method")),
+                kept=sum(1 for d in decisions.values() if d.get("status") == "keep"),
+                flagged=flagged, new=new, still=still, quiet=quiet, nohdr=nohdr[:40])
+
+
+def _render_review(data: dict) -> str:
+    blob = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    return (REVIEW_TEMPLATE.replace("__TITLE__", html.escape(f"lethe review — {data['scan_day']}"))
+            .replace("__DATA__", blob))
+
+
+REVIEW_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+:root{--bg:#f6f4ef;--card:#fff;--ink:#1d1d1b;--mute:#6b6a65;--line:#e4e1d8;--keep:#2f7d4f;--cut:#b4532a;--junk:#8a2b2b;--wait:#5a6b85;--acc:#1d1d1b}
+@media (prefers-color-scheme:dark){:root{--bg:#141412;--card:#1d1d1a;--ink:#ecebe6;--mute:#9b998f;--line:#2e2d29;--acc:#ecebe6}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif}
+main{max-width:760px;margin:0 auto;padding:20px 14px 120px}
+h1{font-size:22px;margin:4px 0 2px;letter-spacing:-.01em}
+.sub{color:var(--mute);font-size:13px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:16px 0 8px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px}
+.stat b{display:block;font-size:20px}
+.stat span{font-size:12px;color:var(--mute)}
+h2{font-size:15px;margin:26px 0 4px;text-transform:uppercase;letter-spacing:.05em}
+.note{color:var(--mute);font-size:13px;margin:0 0 10px}
+.empty{color:var(--mute);font-size:13px;font-style:italic;margin:4px 0}
+.row{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:6px 0;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.who{flex:1 1 240px;min-width:0}
+.who .n{font-weight:600}
+.who .a{color:var(--mute);font-size:12px;word-break:break-all}
+.meta{font-size:12px;color:var(--mute)}
+.late{color:var(--cut);font-weight:600}
+.seg{display:flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{border:0;background:transparent;color:var(--mute);padding:7px 10px;font:inherit;font-size:13px;cursor:pointer}
+.seg button+button{border-left:1px solid var(--line)}
+.seg button.on[data-v=keep]{background:var(--keep);color:#fff}
+.seg button.on[data-v=unsub],.seg button.on[data-v=resend],.seg button.on[data-v=rule]{background:var(--cut);color:#fff}
+.seg button.on[data-v=junk]{background:var(--junk);color:#fff}
+.seg button.on[data-v=wait],.seg button.on[data-v=skip]{background:var(--wait);color:#fff}
+.bar{position:fixed;left:0;right:0;bottom:0;background:var(--card);border-top:1px solid var(--line);padding:10px 14px;display:flex;gap:10px;align-items:center;justify-content:center}
+.bar button{background:var(--acc);color:var(--bg);border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:600;cursor:pointer}
+.bar .sum{font-size:13px;color:var(--mute)}
+#out{display:none;width:100%;height:220px;margin-top:16px;font:12px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);padding:8px}
+details{margin:6px 0}
+summary{cursor:pointer;color:var(--mute);font-size:13px}
+@media (max-width:520px){.stats{grid-template-columns:repeat(2,1fr)}}
+</style>
+</head>
+<body>
+<main>
+<h1 id="title"></h1>
+<div class="sub" id="sub"></div>
+<div class="stats">
+ <div class="stat"><b id="sMsg"></b><span id="sMsgL"></span></div>
+ <div class="stat"><b id="sList"></b><span>senders with an unsubscribe header</span></div>
+ <div class="stat"><b id="sNew"></b><span>need a decision</span></div>
+ <div class="stat"><b id="sStill"></b><span>still mailing after unsubscribe</span></div>
+</div>
+
+<h2>Looks like phishing</h2>
+<p class="note">The sender or its display name looks wrong. Unsubscribing would only tell them your address is live. Junk them in your mail app instead.</p>
+<div id="flag"></div>
+
+<h2>New senders</h2>
+<p class="note">Mailing lists you have not decided on yet. Each is set to Unsubscribe; flip the ones you want to keep.</p>
+<div id="new"></div>
+
+<h2>Still mailing after unsubscribe</h2>
+<p class="note">Senders have 10 business days to stop. Before the deadline, mail still arriving isn't a failure; after it, re-send the unsubscribe.</p>
+<div id="still"></div>
+<details><summary id="quietSum"></summary><div id="quiet"></div></details>
+
+<h2>No unsubscribe header</h2>
+<p class="note">Frequent senders with nothing to unsubscribe through. An inbox rule in your mail app can send their mail straight to Deleted Items; lethe can't create one, so picks here come back as a to-do.</p>
+<details><summary id="nohdrSum"></summary><div id="nohdr"></div></details>
+<textarea id="out" readonly></textarea>
+</main>
+
+<div class="bar"><span class="sum" id="sum"></span><button id="copy">Copy decisions</button></div>
+
+<script>
+const D=__DATA__;
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const day=s=>new Date(s+'T12:00:00');
+const fmt=d=>d.toLocaleDateString('en-US',{month:'short',day:'numeric'});
+function bizEnd(since){let d=day(since),n=0;while(n<10){d.setDate(d.getDate()+1);const w=d.getDay();if(w&&w<6)n++}return d}
+const KEY='lethe-review-'+D.scan_id;
+let S={};try{S=JSON.parse(localStorage.getItem(KEY)||'{}')}catch(e){}
+function save(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}}
+
+$('title').textContent='Mail review: '+fmt(day(D.scan_day));
+$('sub').innerHTML=`lethe · ${D.provider==='gmail'?'Gmail':'Microsoft 365'} · last ${D.days} days · scan ${esc(D.scan_id)}. Nothing changes until you tap <b>Copy decisions</b> and paste the result back to your assistant.`;
+$('sMsg').textContent=D.messages.toLocaleString();$('sMsgL').textContent=`messages · ${D.senders.toLocaleString()} senders`;
+$('sList').textContent=D.list_senders.toLocaleString();
+$('sNew').textContent=D.new.length+D.flagged.length;$('sStill').textContent=D.still.length;
+
+function row(host,sec,it,opts,def,meta){
+ const id=sec+'|'+it.addr; if(!(id in S))S[id]=def;
+ const el=document.createElement('div');el.className='row';
+ el.innerHTML=`<div class="who"><div class="n">${esc(it.name)}</div><div class="a">${esc(it.addr)}</div><div class="meta">${meta}</div></div><div class="seg">${opts.map(([v,l])=>`<button data-v="${v}">${l}</button>`).join('')}</div>`;
+ const bs=el.querySelectorAll('button');const paint=()=>bs.forEach(b=>b.classList.toggle('on',b.dataset.v===S[id]));
+ bs.forEach(b=>b.onclick=()=>{S[id]=b.dataset.v;save();paint();tally()});paint();host.appendChild(el);
+}
+function empty(host,t){host.innerHTML=`<p class="empty">${t}</p>`}
+const lists=it=>it.lists>1?` · <b>${it.lists} lists</b>`:'';
+
+D.flagged.length?D.flagged.forEach(it=>row($('flag'),'flag',it,[['junk','Junk'],['skip','Leave']],'junk',
+ `${esc(it.why)} · ${it.count} msg · last ${it.last.slice(5)}`)):empty($('flag'),'Nothing suspicious.');
+D.new.length?D.new.forEach(it=>row($('new'),'new',it,[['keep','Keep'],['unsub','Unsubscribe'],['junk','Junk']],'unsub',
+ `${it.count} msg · last ${it.last.slice(5)} · ${it.method}${lists(it)}`)):empty($('new'),'No new senders.');
+const today=day(D.scan_day);
+D.still.length?D.still.forEach(it=>{const end=bizEnd(it.since),late=end<today;
+ row($('still'),'still',it,[['wait','Wait'],['resend',it.lists>1?`Re-send all ${it.lists}`:'Re-send now'],['keep','Keep']],late?'resend':'wait',
+ `${it.count} in ${D.days} days · last ${it.last.slice(5)} · unsubscribed ${it.since.slice(5)} · `+(late?`<span class="late">deadline ${fmt(end)} passed</span>`:`deadline ${fmt(end)}`)+lists(it))}):empty($('still'),'Everyone you unsubscribed from has stopped.');
+$('quietSum').textContent=`Quiet for a week or more, so they look stopped (${D.quiet.length})`;
+D.quiet.forEach(it=>row($('quiet'),'quiet',it,[['wait','Done'],['resend','Re-send']],'wait',`${it.count} in ${D.days} days · last ${it.last.slice(5)} · unsubscribed ${it.since.slice(5)}`));
+$('nohdrSum').textContent=`Senders with 3 or more messages and no header (${D.nohdr.length})`;
+D.nohdr.forEach(it=>row($('nohdr'),'rule',it,[['skip','Leave'],['rule','Rule → Delete']],'skip',`${it.count} msg · last ${it.last.slice(5)}`));
+
+function tally(){const c={};Object.values(S).forEach(v=>{c[v]=(c[v]||0)+1});
+ $('sum').textContent=`Keep ${c.keep||0} · Unsub ${c.unsub||0} · Re-send ${c.resend||0} · Junk ${c.junk||0} · Rules ${c.rule||0}`}
+tally();save();
+const LBL={keep:'KEEP',unsub:'UNSUB',junk:'JUNK',resend:'RESEND',rule:'RULE-DELETE',wait:'WAIT',skip:'LEAVE'};
+$('copy').onclick=()=>{const g={};Object.entries(S).forEach(([k,v])=>{const addr=k.slice(k.indexOf('|')+1);(g[LBL[v]]=g[LBL[v]]||[]).push(addr)});
+ const txt=`lethe review ${D.scan_id} decisions\n`+Object.entries(g).map(([k,a])=>`${k} (${a.length}):\n`+a.join('\n')).join('\n\n');
+ const show=()=>{const o=$('out');o.style.display='block';o.value=txt;o.focus();o.select();$('copy').textContent='Select and copy below'};
+ const done=()=>{$('copy').textContent='Copied ✓';setTimeout(()=>$('copy').textContent='Copy decisions',1500)};
+ if(navigator.clipboard)navigator.clipboard.writeText(txt).then(done,show);else show()};
+</script>
+</body>
+</html>
+"""
+
+
 # ---------------------------------------------------------------- tools
 
 @mcp.tool()
@@ -497,10 +739,18 @@ def lethe_scan(days: int = 90, top: int = 25) -> dict:
     try:
         for m in gen:
             total += 1
-            s = senders.setdefault(m["addr"], dict(addr=m["addr"], names=set(), count=0, last="", lu="", lup="", lid=""))
+            s = senders.setdefault(m["addr"], dict(addr=m["addr"], names=set(), count=0, last="", lu="", lup="", lid="",
+                                                     lists={}))
             s["count"] += 1
             if m["name"]:
                 s["names"].add(m["name"])
+            if m["lu"]:
+                # One sender can run several lists (TLDR sends a dozen newsletters from one address),
+                # each with its own unsubscribe link. Keep the newest header for every list.
+                key = parse_list_id(m["lid"]) or m["name"] or m["addr"]
+                cur = s["lists"].get(key)
+                if cur is None or m["when"] >= cur["when"]:
+                    s["lists"][key] = dict(when=m["when"], name=m["name"], lu=m["lu"], lup=m["lup"])
             if m["when"] >= s["last"]:
                 s["last"] = m["when"]
                 if m["lu"]:  # keep the NEWEST header: unsubscribe tokens can expire
@@ -515,9 +765,17 @@ def lethe_scan(days: int = 90, top: int = 25) -> dict:
         method = ("one-click" if targets["https"] and is_one_click(s["lup"]) else
                   "link" if targets["https"] else "mailto" if targets["mailto"] else None)
         names = sorted(s["names"])
+        lists = []
+        for key, l in sorted(s["lists"].items(), key=lambda kv: kv[1]["when"], reverse=True):
+            t = parse_list_unsubscribe(l["lu"])
+            lm = ("one-click" if t["https"] and is_one_click(l["lup"]) else
+                  "link" if t["https"] else "mailto" if t["mailto"] else None)
+            if lm:
+                lists.append(dict(list_id=key, name=l["name"], last=l["when"][:10], method=lm,
+                                  url=(t["https"] or t["mailto"])[0]))
         rows.append(dict(addr=s["addr"], name=names[0] if names else "", names=names, count=s["count"],
                          last=s["last"][:10], method=method, targets=targets, lu_raw=s["lu"][:2000], list_id=parse_list_id(s["lid"]),
-                         flags=flags_for(s["addr"], names, s["lu"]) if method else [], status=None))
+                         lists=lists, flags=flags_for(s["addr"], names, s["lu"]) if method else [], status=None))
     rows.sort(key=lambda r: -r["count"])
     scan_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     scan = dict(scan_id=scan_id, provider=PROVIDER, days=days, since=since.isoformat(timespec="seconds"),
@@ -603,10 +861,21 @@ def lethe_unsubscribe(senders: list[str], confirm: bool = False, scan_id: str | 
                     skipped=skipped, next="Call again with confirm=true to act.")
 
     def act(r):
-        url = r["targets"]["https"][0]
-        ok, detail = _request(url, post=(r["method"] == "one-click"))
-        status = ("unsubscribed" if ok and r["method"] == "one-click" else
-                  "link visited (may need a confirm click)" if ok else f"failed: {detail}")
+        # Every list the sender runs, not just the newest one.
+        targets = _list_targets(r, allow_link_visits)
+        outcomes = [(l, *_request(l["url"], post=(l["method"] == "one-click"))) for l in targets]
+        ok = [o for o in outcomes if o[1]]
+        detail = "; ".join(f"{l['list_id']}: {d}" for l, _, d in outcomes)[:500]
+        if not ok:
+            status = f"failed: {outcomes[0][2] if outcomes else 'no usable link'}"
+        elif len(ok) < len(outcomes):
+            status = f"partial: {len(ok)} of {len(outcomes)} lists"
+        elif all(l["method"] == "one-click" for l, _, _ in outcomes):
+            status = "unsubscribed"
+        else:
+            status = "link visited (may need a confirm click)"
+        if len(outcomes) > 1 and status == "unsubscribed":
+            status = f"unsubscribed ({len(outcomes)} lists)"
         return r["addr"], r["method"], status, detail
 
     results = []
@@ -615,13 +884,15 @@ def lethe_unsubscribe(senders: list[str], confirm: bool = False, scan_id: str | 
             idx[addr]["status"] = status
             results.append(dict(addr=addr, method=method, status=status))
             _audit("unsubscribe", scan_id=scan["scan_id"], addr=addr, method=method, status=status, detail=detail)
+            if not status.startswith("failed"):
+                _decide(addr, "unsubscribed", idx[addr]["name"])
     _write_private(SCANS / f"{scan['scan_id']}.json", json.dumps(scan, ensure_ascii=False))
     manual_new = _manual_record([
         dict(addr=r["addr"], name=r["name"], list_id=r.get("list_id", ""), url=r["targets"]["https"][0],
              reason=f"automatic unsubscribe failed: {idx[r['addr']]['status'][len('failed: '):]}", flags=r["flags"])
         for r in plan if idx[r["addr"]]["status"].startswith("failed")])
-    c = Counter("ok" if r["status"] == "unsubscribed" else "visited" if r["status"].startswith("link") else "failed"
-                for r in results)
+    c = Counter("ok" if r["status"].startswith("unsubscribed") else "visited" if r["status"].startswith("link")
+                else "partial" if r["status"].startswith("partial") else "failed" for r in results)
     return dict(scan_id=scan["scan_id"], summary=dict(c), results=results, skipped=skipped,
                 manual_new=manual_new,
                 note="Senders may take up to 10 days to stop. Existing mail is not touched.")
@@ -675,6 +946,66 @@ def lethe_report(scan_id: str | None = None) -> dict:
     done = [_sender_line(r) for r in scan["senders"] if r.get("status")]
     return dict(scan_id=scan["scan_id"], acted_on=len(done),
                 summary=dict(Counter(r["status"].split(":")[0] for r in done)), senders=done)
+
+
+@mcp.tool()
+def lethe_review(scan_id: str | None = None, include_html: bool = False) -> dict:
+    """Write the review page for a scan (latest by default): one HTML file that sorts senders into
+    Looks like phishing, New senders, Still mailing after unsubscribe (with each sender's 10-business-day
+    deadline), and No unsubscribe header. Every row has buttons; the page's Copy decisions button makes
+    the text lethe_apply_review takes. Senders already decided (decisions.json) are not asked again.
+    Returns the file path; include_html=true also returns the page itself, for publishing it somewhere
+    the user can open it."""
+    scan, err = _load_scan(scan_id)
+    if err:
+        return {"error": err}
+    _home()
+    data = _review_data(scan, _decisions_load())
+    REVIEWS.mkdir(parents=True, exist_ok=True)
+    path = REVIEWS / f"{scan['scan_id']}.html"
+    page = _render_review(data)
+    _write_private(path, page)
+    _audit("review", scan_id=scan["scan_id"])
+    out = dict(scan_id=scan["scan_id"], path=str(path),
+               counts=dict(flagged=len(data["flagged"]), new=len(data["new"]), still_mailing=len(data["still"]),
+                           quiet=len(data["quiet"]), no_header=len(data["nohdr"])),
+               next="Open the page, pick an action per sender, tap Copy decisions, and pass the text to "
+                    "lethe_apply_review (first without confirm to see the plan).")
+    if include_html:
+        out["html"] = page
+    return out
+
+
+@mcp.tool()
+def lethe_apply_review(decisions: str, confirm: bool = False, scan_id: str | None = None,
+                       allow_link_visits: bool = False) -> dict:
+    """Carry out the text made by the review page's Copy decisions button.
+
+    UNSUB, UNSUB-ALL-LISTS and RESEND senders are unsubscribed (every list each one runs), exactly as
+    lethe_unsubscribe would. KEEP, JUNK, RULE-DELETE and LEAVE are remembered in decisions.json so the
+    next review doesn't ask again. lethe cannot touch the mailbox, so JUNK and RULE-DELETE senders are
+    returned as a to-do for the user's mail app. WAIT changes nothing.
+
+    Nothing happens without confirm=true. Without it, this returns the plan."""
+    picks = parse_review_text(decisions)
+    if not picks:
+        return {"error": "No decisions found. Pass the text from the review page's Copy decisions button."}
+    unsub = picks.get("unsub", [])
+    result = (lethe_unsubscribe(unsub, confirm=confirm, scan_id=scan_id, allow_link_visits=allow_link_visits)
+              if unsub else None)
+    remember = {k: picks.get(k, []) for k in ("keep", "junk", "rule", "leave")}
+    if confirm:
+        scan, _ = _load_scan(scan_id)
+        names = {r["addr"]: r.get("name", "") for r in (scan or {}).get("senders", [])}
+        _decide_many([(a, st, names.get(a, "")) for st, addrs in remember.items() for a in addrs])
+        _audit("apply_review", **{k: len(v) for k, v in picks.items()})
+    return dict(dry_run=not confirm, unsubscribe=result,
+                remembered={k: len(v) for k, v in remember.items()},
+                waiting=len(picks.get("wait", [])),
+                for_your_mail_app=dict(junk=remember["junk"], rule_to_deleted_items=remember["rule"]),
+                note=("Call again with confirm=true to act." if not confirm else
+                      "lethe cannot move mail or create rules: junk and rule senders are listed for you to "
+                      "handle in your mail app."))
 
 
 # ---------------------------------------------------------------- entry points

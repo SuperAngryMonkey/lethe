@@ -31,7 +31,9 @@ See [SECURITY.md](SECURITY.md) for what these guarantees rest on and where they 
 | `lethe_login` / `lethe_login_finish` | Sign in (M365 device code; Gmail opens a browser on the host) |
 | `lethe_scan(days=90)` | Read `From` + `List-Unsubscribe` headers, group by sender, save a scan |
 | `lethe_senders(query, method, limit, offset)` | Page through a scan, biggest senders first |
-| `lethe_unsubscribe(senders=[...], confirm)` | Without `confirm`, returns the plan. With it, sends one-click unsubscribes |
+| `lethe_unsubscribe(senders=[...], confirm)` | Without `confirm`, returns the plan. With it, sends one-click unsubscribes, one per list when a sender runs several |
+| `lethe_review` | Writes the review page (HTML) for the latest scan: phishing, new senders, still mailing, no-header senders |
+| `lethe_apply_review(decisions, confirm)` | Takes the text the page's Copy decisions button makes and carries it out |
 | `lethe_manual_list(include_done, query)` | Senders you have to unsubscribe from by hand: sender, list ID, link, reason, date first seen |
 | `lethe_manual_done(senders=[...])` | Mark entries on that list done (`done=false` puts them back) |
 | `lethe_report` | Everything done for a scan, per sender |
@@ -45,6 +47,19 @@ On its first real mailbox (90 days, 13,042 messages), lethe found 592 senders wi
 - **one-click** — the sender advertises `List-Unsubscribe-Post: List-Unsubscribe=One-Click`. lethe POSTs that body to the sender's https URL. It is the same mechanism mail providers use behind their own Unsubscribe buttons, and Gmail and Yahoo require it of bulk senders, so most lists support it.
 - **link** — an https URL with no one-click support. Skipped unless you pass `allow_link_visits=true`; a visited link may still need a confirm click on the sender's page.
 - **mailto** — reported back to you, never sent.
+
+### The review page
+
+After a scan, `lethe_review` writes one HTML page that sorts every sender into what needs a decision:
+
+- **Looks like phishing**: flagged senders, set to junk.
+- **New senders**: mailing lists you have not decided on yet.
+- **Still mailing after unsubscribe**: senders lethe unsubscribed you from that have kept sending, each with its legal deadline (10 business days after you unsubscribed). Senders that have gone quiet fold away.
+- **No unsubscribe header**: frequent senders lethe cannot unsubscribe from, folded away, for an inbox rule if you want one.
+
+Each row has buttons (Keep, Unsubscribe, Junk, Wait, Re-send, Rule). Nothing happens on the page itself. Tap **Copy decisions** and paste the text back to your assistant, which passes it to `lethe_apply_review`: unsubscribes run (every list the sender has, once you confirm), keeps are remembered so later reviews do not ask again, and junk and rule picks come back as a short to-do for your mail app, because lethe cannot touch your mailbox.
+
+Decisions live in `decisions.json` in `LETHE_HOME`. Run a scan and a review every week or two and the page only shows what changed.
 
 ### The manual unsubscribe list
 
